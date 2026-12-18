@@ -16,8 +16,19 @@ from . import sources
 from .scoring import enrich
 
 app = FastAPI(title="Digital Footprint Audit API", version="0.1.0")
-origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:8080,http://localhost:5173").split(",") if o.strip()]
-app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"])
+DEFAULT_ORIGINS = (
+    "http://localhost:8080,http://127.0.0.1:8080,"
+    "http://localhost:5173,http://127.0.0.1:5173"
+)
+origins = [o.strip().rstrip("/") for o in os.getenv("CORS_ORIGINS", DEFAULT_ORIGINS).split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+    allow_credentials=False,
+    max_age=600,
+)
 
 
 NICK_RE = re.compile(r"^[\w.\-]{1,40}$")
