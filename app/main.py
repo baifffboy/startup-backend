@@ -1,16 +1,37 @@
-import asyncio, os
+import asyncio, os, re, time
+from collections import defaultdict, deque
 from typing import List, Optional
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 from . import sources
-from .scoring import enrich, CATEGORY_TITLES
+from .scoring import enrich
 
 app = FastAPI(title="Digital Footprint Audit API", version="0.1.0")
-origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",") if o.strip()]
+origins = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:8080,http://localhost:5173").split(",") if o.strip()]
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"])
+
+
+NICK_RE = re.compile(r"^[\w.\-]{1,40}$")
+RATE_LIMIT, RATE_WINDOW = 5, 60  # запросов на IP за окно (сек)
+_hits = defaultdict(deque)
+
+
+def check_rate(ip: str):
+    now, q = time.monotonic(), _hits[ip]
+    while q and now - q[0] > RATE_WINDOW:
+        q.popleft()
+    if len(q) >= RATE_LIMIT:
+        raise HTTPException(429, "Слишком много запросов, попробуйте через минуту.")
+    q.append(now)
 
 
 class AuditRequest(BaseModel):
@@ -28,10 +49,13 @@ def health():
 
 
 @app.post("/api/audit")
-async def audit(req: AuditRequest):
+async def audit(req: AuditRequest, request: Request):
+    check_rate(request.client.host if request.client else "unknown")
     if not req.consent:
         raise HTTPException(400, "Необходимо согласие на обработку введённых идентификаторов.")
     nicks = [n.strip().lstrip("@") for n in req.nicknames if n.strip()]
+    if any(not NICK_RE.match(n) for n in nicks):
+        raise HTTPException(400, "Никнейм: до 40 символов — буквы, цифры, _, . и -.")
     if not any([req.full_name, req.email, req.phone, nicks]):
         raise HTTPException(400, "Укажите хотя бы один идентификатор.")
 
@@ -47,7 +71,8 @@ async def audit(req: AuditRequest):
             jobs.append(sources.web_mentions(client, f'"{req.phone}"', "телефон", "contact"))
         if req.email:
             jobs.append(sources.web_mentions(client, f'"{req.email}"', "email", "contact"))
-        results = [i for part in await asyncio.gather(*jobs) for i in part]
+        parts = await asyncio.gather(*jobs, return_exceptions=True)
+        results = [i for part in parts if not isinstance(part, Exception) for i in part]
 
     for ident in [req.full_name, str(req.email) if req.email else None, req.phone, *nicks]:
         if ident:

@@ -8,7 +8,7 @@ UA = {"User-Agent": "Mozilla/5.0 (DigitalFootprintAudit MVP)"}
 # (название, шаблон URL, как определить наличие)
 NICK_SITES = [
     ("GitHub", "https://github.com/{u}", "status"),
-    ("GitLab", "https://gitlab.com/{u}", "status"),
+    ("GitLab", "https://gitlab.com/{u}", "gitlab"),
     ("Habr", "https://habr.com/ru/users/{u}/", "status"),
     ("DEV", "https://dev.to/{u}", "status"),
     ("Keybase", "https://keybase.io/{u}", "status"),
@@ -26,8 +26,15 @@ def _item(kind, title, url, desc, source, confidence):
 async def check_nick(client, nick, name, tpl, mode):
     url = tpl.format(u=quote_plus(nick))
     try:
+        if mode == "gitlab":
+            r = await client.get("https://gitlab.com/api/v4/users", params={"username": nick}, headers=UA)
+            if r.status_code != 200 or not r.json():
+                return None
+            return _item("profile", f"{name}: @{nick}", url,
+                         f"Найден публичный профиль с никнеймом «{nick}». Совпадение ника не доказывает, что аккаунт ваш.",
+                         name, 0.45)
         r = await client.get(url, headers=UA, follow_redirects=True)
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError):
         return None
     if r.status_code != 200:
         return None

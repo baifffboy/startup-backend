@@ -6,7 +6,7 @@ FastAPI-бэкенд MVP. Принимает идентификаторы (ФИ�
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # необязательно
+cp .env.example .env   # необязательно, подхватывается автоматически
 uvicorn app.main:app --reload
 ```
 Документация API: http://localhost:8000/docs
@@ -19,4 +19,6 @@ uvicorn app.main:app --reload
 Никнеймы: GitHub, GitLab, Habr, DEV, Keybase, Telegram, Pinterest, Steam. Email: Gravatar, Have I Been Pwned (нужен `HIBP_API_KEY`). Упоминания по ФИО/телефону: Brave Search (нужен `BRAVE_API_KEY`); без ключей даются ссылки на ручной поиск.
 
 ## Приватность
+Для проверки данные передаются внешним сервисам: email — в Gravatar (MD5-хеш) и Have I Been Pwned; ФИО, телефон и email — в Brave Search (если заданы ключи); никнеймы — на проверяемые площадки. Об этом нужно сообщать пользователю в согласии. Лимит: 5 запросов в минуту с одного IP (в памяти процесса).
+
 Идентификаторы не пишутся в базу и логи, обрабатываются только в рамках запроса. Нужно явное согласие (`consent`). Удаление данных с внешних сайтов не выполняется.
