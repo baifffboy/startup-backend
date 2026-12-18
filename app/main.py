@@ -43,6 +43,9 @@ def check_rate(ip: str):
     if len(q) >= RATE_LIMIT:
         raise HTTPException(429, "Слишком много запросов, попробуйте через минуту.")
     q.append(now)
+    if len(_hits) > 10000:  # не даём словарю расти бесконечно
+        for k in [k for k, v in _hits.items() if not v or now - v[-1] > RATE_WINDOW]:
+            del _hits[k]
 
 
 class AuditRequest(BaseModel):
