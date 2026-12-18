@@ -18,6 +18,13 @@ uvicorn app.main:app --reload
 ## CORS
 Разрешённые источники задаются в `CORS_ORIGINS` (через запятую, без пути и завершающего `/`). Разрешены только методы GET, POST, OPTIONS и заголовок Content-Type, cookies не используются. Страница, открытая как `file://`, работать не будет — запускайте клиент через `python -m http.server 8080`. Для продакшена укажите точный адрес клиента, например `https://baifffboy.github.io`.
 
+## Тесты
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+Внешние сервисы заменены заглушками (`httpx.MockTransport`), интернет не нужен. `tests/test_http.py` проверяет CORS и валидацию через `TestClient`.
+
 ## Источники MVP
 Никнеймы: GitHub, GitLab, Habr, DEV, Keybase, Telegram, Pinterest, Steam. Email: Gravatar, Have I Been Pwned (нужен `HIBP_API_KEY`). Упоминания по ФИО/телефону: Brave Search (нужен `BRAVE_API_KEY`); без ключей даются ссылки на ручной поиск.
 
