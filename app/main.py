@@ -67,7 +67,7 @@ async def audit(req: AuditRequest, request: Request):
     check_rate(request.client.host if request.client else "unknown")
     if not req.consent:
         raise HTTPException(400, "Необходимо согласие на обработку введённых идентификаторов.")
-    nicks = [n.strip().lstrip("@") for n in req.nicknames if n.strip()]
+    nicks = list(dict.fromkeys(n.strip().lstrip("@") for n in req.nicknames if n.strip()))
     if any(not NICK_RE.match(n) for n in nicks):
         raise HTTPException(400, "Никнейм: до 40 символов — буквы, цифры, _, . и -.")
     if not any([req.full_name, req.email, req.phone, nicks]):
