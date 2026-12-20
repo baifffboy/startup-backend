@@ -46,9 +46,113 @@ def test_telegram_requires_title_marker():
     assert run(_nick(lambda r: httpx.Response(200, text='<div class="tgme_page_title">'), "x", "Telegram"))
 
 
-def test_steam_not_found_text():
-    assert run(_nick(lambda r: httpx.Response(200, text="The specified profile could not be found"), "x", "Steam")) is None
-    assert run(_nick(lambda r: httpx.Response(200, text="ok"), "x", "Steam"))
+def test_telegram_generic_page_means_missing_and_photo_marker_counts():
+    assert run(_nick(lambda r: httpx.Response(200, text="<title>Telegram: Contact @x</title>"), "x", "Telegram")) is None
+    assert run(_nick(lambda r: httpx.Response(200, text='<img class="tgme_page_photo_image">'), "x", "Telegram"))
+
+
+def test_telegram_sends_browser_user_agent():
+    seen = []
+
+    def h(r):
+        seen.append(r.headers["user-agent"])
+        return httpx.Response(200, text='<div class="tgme_page_title">')
+    run(_nick(h, "ivan", "Telegram"))
+    assert "Mozilla/5.0" in seen[0] and "Chrome" in seen[0]
+
+
+def test_rate_limited_request_is_retried_once(monkeypatch):
+    monkeypatch.setattr(sources, "RETRY_DELAY", 0)
+    n = {"c": 0}
+
+    def h(r):
+        n["c"] += 1
+        return httpx.Response(429) if n["c"] == 1 else httpx.Response(200, text='<div class="tgme_page_title">')
+    assert run(_nick(h, "ivan", "Telegram")) and n["c"] == 2
+    n["c"] = 0
+    assert run(_nick(lambda r: (n.__setitem__("c", n["c"] + 1), httpx.Response(429))[1], "ivan", "Telegram")) is None
+    assert n["c"] == 2
+
+
+def test_pinterest_uses_oembed_not_the_always_200_profile_page():
+    seen = []
+
+    def h(r):
+        seen.append(str(r.url))
+        if "oembed" in str(r.url):
+            return httpx.Response(404)
+        return httpx.Response(200, text="<html>Pinterest</html>")
+    assert run(_nick(h, "ghost", "Pinterest")) is None
+    assert "oembed.json" in seen[0] and "pinterest.com%2Fghost%2F" in seen[0]
+    assert len(seen) == 1
+
+
+def test_pinterest_found_links_to_profile_and_blocked_is_unknown():
+    res = run(_nick(lambda r: httpx.Response(200, json={"type": "rich"}), "ivan", "Pinterest"))
+    assert res and res["url"] == "https://www.pinterest.com/ivan/"
+    assert run(_nick(lambda r: httpx.Response(403), "ivan", "Pinterest")) is None
+
+
+def steam_html(*rows):
+    return "".join(f'<div class="search_row"><a class="searchPersonaName" href="{u}">{n}</a><br /></div>' for u, n in rows)
+
+
+async def _steam(handler, nick="blue"):
+    async with client_with(handler) as c:
+        return await sources.check_steam(c, nick)
+
+
+def steam_handler(rows, vanity=404, seen=None):
+    def h(r):
+        if seen is not None:
+            seen.append(r)
+        if "SearchCommunityAjax" in str(r.url):
+            return httpx.Response(200, json={"success": 1, "html": steam_html(*rows)})
+        return httpx.Response(vanity, text="ok" if vanity == 200 else "")
+    return h
+
+
+def test_steam_returns_all_accounts_with_same_name():
+    rows = [("https://steamcommunity.com/id/blue", "blue"),
+            ("https://steamcommunity.com/profiles/76561198000000001", "Blue"),
+            ("https://steamcommunity.com/profiles/76561198000000002", "BLUE"),
+            ("https://steamcommunity.com/profiles/76561198000000003", "blue_sky"),
+            ("https://steamcommunity.com/id/other", "someone")]
+    res = run(_steam(steam_handler(rows)))
+    assert [i["url"] for i in res] == [r[0] for r in rows[:3]]
+    assert all(i["source"] == "Steam" and i["kind"] == "profile" for i in res)
+
+
+def test_steam_matches_custom_url_and_dedupes_with_vanity_page():
+    rows = [("https://steamcommunity.com/id/blue", "Totally Different")]
+    res = run(_steam(steam_handler(rows, vanity=200)))
+    assert len(res) == 1 and res[0]["url"] == "https://steamcommunity.com/id/blue"
+
+
+def test_steam_vanity_only_when_search_fails():
+    def h(r):
+        if "SearchCommunityAjax" in str(r.url):
+            return httpx.Response(200, text="<html>not json</html>")
+        return httpx.Response(200, text="profile")
+    assert len(run(_steam(h))) == 1
+    assert run(_steam(lambda r: httpx.Response(200, text="The specified profile could not be found"))) == []
+
+
+def test_steam_session_cookie_matches_param_and_filters_users():
+    seen = []
+    run(_steam(steam_handler([], seen=seen)))
+    req = [r for r in seen if "SearchCommunityAjax" in str(r.url)][0]
+    sid = req.url.params["sessionid"]
+    assert sid and req.headers["cookie"] == f"sessionid={sid}"
+    assert req.url.params["filter"] == "users" and req.url.params["text"] == "blue"
+
+
+def test_steam_ignores_foreign_links_unescapes_names_and_caps_results():
+    rows = [("https://evil.example/id/blue", "blue"), ("https://steamcommunity.com/id/a", "R&amp;B")]
+    assert run(_steam(steam_handler(rows), nick="R&B"))[0]["title"] == "Steam: R&B"
+    many = [(f"https://steamcommunity.com/profiles/{i}", "blue") for i in range(30)]
+    assert len(run(_steam(steam_handler(many)))) == sources.STEAM_MAX
+    assert run(_steam(steam_handler([rows[0]]))) == []
 
 
 def test_network_error_is_swallowed():
@@ -78,7 +182,8 @@ def test_check_nicks_covers_all_sites():
         async with client_with(h) as c:
             return await sources.check_nicks(c, ["a", "b"])
     assert run(go()) == []
-    assert len(calls) == 2 * len(sources.NICK_SITES)
+    # Steam делает 2 запроса (личный URL + поиск), остальные площадки — по одному
+    assert len(calls) == 2 * (len(sources.NICK_SITES) + 1)
 
 
 def test_gravatar_uses_md5_of_lowercased_email():
