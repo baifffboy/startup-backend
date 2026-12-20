@@ -1,9 +1,14 @@
 """Ограниченный набор открытых источников для MVP."""
-import asyncio, hashlib, os
-from urllib.parse import quote_plus
+import asyncio, hashlib, html, os, re, secrets
+from urllib.parse import quote_plus, urlparse
 import httpx
 
-UA = {"User-Agent": "Mozilla/5.0 (DigitalFootprintAudit MVP)"}
+UA = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+RETRY_DELAY = 0.7  # пауза перед повтором при 429/503
+STEAM_MAX = 10
 
 # (название, шаблон URL, как определить наличие)
 NICK_SITES = [
@@ -13,7 +18,7 @@ NICK_SITES = [
     ("DEV", "https://dev.to/{u}", "status"),
     ("Keybase", "https://keybase.io/{u}", "status"),
     ("Telegram", "https://t.me/{u}", "telegram"),
-    ("Pinterest", "https://www.pinterest.com/{u}/", "status"),
+    ("Pinterest", "https://www.pinterest.com/{u}/", "pinterest"),
     ("Steam", "https://steamcommunity.com/id/{u}", "steam"),
 ]
 
@@ -23,33 +28,105 @@ def _item(kind, title, url, desc, source, confidence):
             "source": source, "confidence": round(confidence, 2)}
 
 
-async def check_nick(client, nick, name, tpl, mode):
-    url = tpl.format(u=quote_plus(nick))
-    try:
-        if mode == "gitlab":
-            r = await client.get("https://gitlab.com/api/v4/users", params={"username": nick}, headers=UA)
-            if r.status_code != 200 or not r.json():
-                return None
-            return _item("profile", f"{name}: @{nick}", url,
-                         f"Найден публичный профиль с никнеймом «{nick}». Совпадение ника не доказывает, что аккаунт ваш.",
-                         name, 0.45)
-        r = await client.get(url, headers=UA, follow_redirects=True)
-    except (httpx.HTTPError, ValueError):
-        return None
-    if r.status_code != 200:
-        return None
-    if mode == "telegram" and "tgme_page_title" not in r.text:
-        return None
-    if mode == "steam" and "The specified profile could not be found" in r.text:
-        return None
+async def _get(client, url, **kw):
+    """GET с одним повтором при 429/503 (площадки ограничивают частые запросы)."""
+    r = await client.get(url, **kw)
+    if r.status_code in (429, 503):
+        await asyncio.sleep(RETRY_DELAY)
+        r = await client.get(url, **kw)
+    return r
+
+
+def _profile(name, nick, url):
     return _item("profile", f"{name}: @{nick}", url,
                  f"Найден публичный профиль с никнеймом «{nick}». Совпадение ника не доказывает, что аккаунт ваш.",
                  name, 0.45)
 
 
+def _telegram_exists(page):
+    # у существующего пользователя/канала/бота есть заголовок и фото профиля;
+    # у несуществующего имени Telegram отдаёт общую страницу без них
+    return "tgme_page_title" in page or "tgme_page_photo_image" in page
+
+
+async def check_nick(client, nick, name, tpl, mode):
+    url = tpl.format(u=quote_plus(nick))
+    try:
+        if mode == "gitlab":
+            r = await _get(client, "https://gitlab.com/api/v4/users", params={"username": nick}, headers=UA)
+            if r.status_code != 200 or not r.json():
+                return None
+            return _profile(name, nick, url)
+        if mode == "pinterest":
+            # главная страница профиля Pinterest отвечает 200 даже для несуществующих имён,
+            # поэтому проверяем через oEmbed: 200 — профиль есть, 404 — нет
+            probe = "https://www.pinterest.com/oembed.json?url=" + quote_plus(url)
+            r = await _get(client, probe, headers=UA, follow_redirects=True)
+            return _profile(name, nick, url) if r.status_code == 200 else None
+        r = await _get(client, url, headers=UA, follow_redirects=True)
+    except (httpx.HTTPError, ValueError):
+        return None
+    if r.status_code != 200:
+        return None
+    if mode == "telegram" and not _telegram_exists(r.text):
+        return None
+    return _profile(name, nick, url)
+
+
+_STEAM_LINK = re.compile(r'<a class="searchPersonaName" href="([^"]+)">([^<]*)</a>')
+
+
+async def check_steam(client, nick):
+    """Steam: личный URL (/id/ник) + поиск по отображаемому имени — под одним именем может быть много аккаунтов."""
+    found = {}
+
+    async def vanity():
+        url = f"https://steamcommunity.com/id/{quote_plus(nick)}"
+        try:
+            r = await _get(client, url, headers=UA, follow_redirects=True)
+        except httpx.HTTPError:
+            return
+        if r.status_code == 200 and "The specified profile could not be found" not in r.text:
+            found[url.lower()] = (url, nick, 0.45, "личный URL")
+
+    async def search():
+        sid = secrets.token_hex(12)
+        try:
+            r = await _get(client, "https://steamcommunity.com/search/SearchCommunityAjax",
+                           params={"text": nick, "filter": "users", "sessionid": sid, "steamid_user": "false", "page": 1},
+                           headers={**UA, "Cookie": f"sessionid={sid}"})
+            if r.status_code != 200:
+                return
+            page = r.json().get("html", "")
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return
+        for url, persona in _STEAM_LINK.findall(page):
+            url, persona = html.unescape(url), html.unescape(persona).strip()
+            if not url.startswith("https://steamcommunity.com/"):
+                continue
+            last = urlparse(url).path.rstrip("/").rsplit("/", 1)[-1]
+            if persona.casefold() == nick.casefold() or last.casefold() == nick.casefold():
+                found.setdefault(url.lower(), (url, persona, 0.4, "имя профиля"))
+
+    await asyncio.gather(vanity(), search())
+    items = []
+    for url, persona, conf, how in list(found.values())[:STEAM_MAX]:
+        items.append(_item("profile", f"Steam: {persona}", url,
+                           f"Найден профиль Steam ({how} совпадает с «{nick}»). С одним именем может быть несколько аккаунтов — проверьте, какой из них ваш.",
+                           "Steam", conf))
+    return items
+
+
 async def check_nicks(client, nicks):
-    tasks = [check_nick(client, n, s[0], s[1], s[2]) for n in nicks for s in NICK_SITES]
-    return [r for r in await asyncio.gather(*tasks) if r]
+    tasks = [check_steam(client, n) if s[2] == "steam" else check_nick(client, n, s[0], s[1], s[2])
+             for n in nicks for s in NICK_SITES]
+    out = []
+    for r in await asyncio.gather(*tasks):
+        if isinstance(r, list):
+            out.extend(r)
+        elif r:
+            out.append(r)
+    return out
 
 
 async def check_email(client, email):
