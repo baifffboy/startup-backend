@@ -63,6 +63,13 @@ def test_nickname_search_end_to_end(mock_http):
     assert res["disclaimer"]
 
 
+def test_steam_accounts_with_same_name_are_all_reported(mock_http):
+    rows = "".join(f'<a class="searchPersonaName" href="https://steamcommunity.com/profiles/{i}">ivan</a>' for i in (1, 2, 3))
+    mock_http.overrides["SearchCommunityAjax"] = httpx.Response(200, json={"success": 1, "html": rows})
+    res = audit(nicknames=["ivan"])
+    assert len([i for i in flat(res) if i["source"] == "Steam"]) == 3
+
+
 def test_duplicate_nicknames_checked_once(mock_http):
     res = audit(nicknames=["ivan", "@ivan", "ivan"])
     assert len([c for c in mock_http if "github.com/ivan" in c]) == 1
