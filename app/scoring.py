@@ -6,6 +6,7 @@ RECOMMENDATIONS = {
     "photo": ("Замените или удалите публичное фото; проверьте настройки приватности аватара.", "https://gravatar.com/profile"),
     "contact": ("Уберите контакт с публичной страницы или запросите удаление у владельца сайта.", "https://myactivity.google.com/results-about-you"),
     "mention": ("Свяжитесь с владельцем сайта или запросите удаление из поиска Google.", "https://myactivity.google.com/results-about-you"),
+    "publication": ("Просмотрите публикацию; если она не нужна — удалите её или ограничьте доступ в настройках площадки.", None),
     "manual": ("Откройте ссылку и проверьте результаты вручную.", None),
 }
 
@@ -15,12 +16,13 @@ CATEGORY_TITLES = {
     "contact": "Контактные данные",
     "mention": "Упоминания",
     "email_exposure": "Утечки данных",
+    "publication": "Публикации",
     "manual": "Ручная проверка",
 }
 
 
 def risk_level(kind: str, confidence: float) -> str:
-    base = {"email_exposure": 3, "contact": 3, "photo": 2, "profile": 2, "mention": 1, "manual": 1}.get(kind, 1)
+    base = {"email_exposure": 3, "contact": 3, "photo": 2, "profile": 2, "publication": 2, "mention": 1, "manual": 1}.get(kind, 1)
     if confidence < 0.5:
         base -= 1
     return {1: "low", 2: "medium"}.get(base, "high") if base > 0 else "low"
