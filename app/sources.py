@@ -18,6 +18,7 @@ NICK_SITES = [
     ("DEV", "https://dev.to/{u}", "status"),
     ("Keybase", "https://keybase.io/{u}", "status"),
     ("Telegram", "https://t.me/{u}", "telegram"),
+    ("ВКонтакте", "https://vk.com/{u}", "status"),
     ("Pinterest", "https://www.pinterest.com/{u}/", "pinterest"),
     ("Steam", "https://steamcommunity.com/id/{u}", "steam"),
 ]
@@ -54,9 +55,13 @@ async def check_nick(client, nick, name, tpl, mode):
     try:
         if mode == "gitlab":
             r = await _get(client, "https://gitlab.com/api/v4/users", params={"username": nick}, headers=UA)
-            if r.status_code != 200 or not r.json():
+            data = r.json() if r.status_code == 200 else []
+            # регистр ника не важен: сравниваем без учёта регистра и берём написание с площадки
+            hit = [u for u in data if str(u.get("username", nick)).casefold() == nick.casefold()]
+            if not hit:
                 return None
-            return _profile(name, nick, url)
+            real = hit[0].get("username", nick)
+            return _profile(name, real, tpl.format(u=quote_plus(real)))
         if mode == "pinterest":
             # главная страница профиля Pinterest отвечает 200 даже для несуществующих имён,
             # поэтому проверяем через oEmbed: 200 — профиль есть, 404 — нет
@@ -129,6 +134,88 @@ async def check_nicks(client, nicks):
     return out
 
 
+def _clean(text, n=200):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text or ""))).strip()[:n]
+
+
+async def _json(client, url, **kw):
+    try:
+        r = await _get(client, url, headers={**UA, **kw.pop("headers", {})}, **kw)
+        return r.json() if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
+async def check_publications(client, nick):
+    """Публикации человека: статьи, записи, комментарии на площадках с открытым API (без ключей)."""
+    async def github():
+        d = await _json(client, "https://api.github.com/search/issues", params={"q": f"author:{nick}", "per_page": 5},
+                        headers={"Accept": "application/vnd.github+json"})
+        return [_item("publication", f"GitHub: {_clean(i.get('title'), 120)}", i["html_url"],
+                      "Обсуждение или запрос на GitHub от этого автора.", "GitHub", 0.45)
+                for i in (d or {}).get("items", []) if i.get("html_url")]
+
+    async def dev():
+        d = await _json(client, "https://dev.to/api/articles", params={"username": nick.lower(), "per_page": 5})
+        return [_item("publication", f"DEV: {_clean(a.get('title'), 120)}", a["url"],
+                      _clean(a.get("description")) or "Статья на DEV.", "DEV", 0.45)
+                for a in (d if isinstance(d, list) else []) if a.get("url")]
+
+    async def hn():
+        d = await _json(client, "https://hn.algolia.com/api/v1/search_by_date",
+                        params={"tags": f"author_{nick}", "hitsPerPage": 5})
+        return [_item("publication", f"Hacker News: {_clean(h.get('title') or h.get('comment_text'), 120)}",
+                      f"https://news.ycombinator.com/item?id={h['objectID']}",
+                      "Запись или комментарий автора на Hacker News.", "Hacker News", 0.45)
+                for h in (d or {}).get("hits", [])
+                if h.get("objectID") and str(h.get("author", "")).casefold() == nick.casefold()]
+
+    async def telegram():
+        try:
+            r = await _get(client, f"https://t.me/s/{quote_plus(nick)}", headers=UA, follow_redirects=True)
+        except httpx.HTTPError:
+            return []
+        if r.status_code == 200 and "tgme_channel_info" in r.text:
+            return [_item("publication", f"Telegram: публичные посты @{nick}", f"https://t.me/s/{quote_plus(nick)}",
+                          "У этого имени есть публичный канал с открытой лентой записей.", "Telegram", 0.45)]
+        return []
+
+    parts = await asyncio.gather(github(), dev(), hn(), telegram(), return_exceptions=True)
+    return [i for p in parts if isinstance(p, list) for i in p]
+
+
+async def published_contacts(client, nick):
+    """Email, который человек сам указал в публичном профиле GitHub."""
+    d = await _json(client, f"https://api.github.com/users/{quote_plus(nick)}", headers={"Accept": "application/vnd.github+json"})
+    if isinstance(d, dict) and d.get("email"):
+        return [_item("contact", f"Email в профиле GitHub: {d['email']}", d.get("html_url") or f"https://github.com/{nick}",
+                      "Адрес указан в открытом профиле и виден всем.", "GitHub", 0.9)]
+    return []
+
+
+async def check_nick_extras(client, nick):
+    a, b = await asyncio.gather(check_publications(client, nick), published_contacts(client, nick), return_exceptions=True)
+    return [i for p in (a, b) if isinstance(p, list) for i in p]
+
+
+async def hn_mentions(client, term, label, kind="mention", exclude=None):
+    """Упоминания другими людьми (комментарии и записи Hacker News), без ключей."""
+    d = await _json(client, "https://hn.algolia.com/api/v1/search",
+                    params={"query": f'"{term}"', "tags": "(story,comment)", "hitsPerPage": 8})
+    out = []
+    for h in (d or {}).get("hits", []):
+        if exclude and str(h.get("author", "")).casefold() == exclude.casefold():
+            continue
+        blob = " ".join(str(h.get(k) or "") for k in ("title", "comment_text", "story_text", "url", "story_title"))
+        if term.casefold() not in html.unescape(blob).casefold() or not h.get("objectID"):
+            continue
+        title = _clean(h.get("title") or h.get("story_title") or h.get("comment_text"), 120)
+        out.append(_item(kind, f"Hacker News: {title}", f"https://news.ycombinator.com/item?id={h['objectID']}",
+                         _clean(h.get("comment_text") or h.get("story_text")) or "Упоминание на Hacker News.",
+                         f"Hacker News ({label})", 0.6 if kind == "contact" else 0.4))
+    return out
+
+
 async def check_email(client, email):
     out = []
     h = hashlib.md5(email.strip().lower().encode()).hexdigest()
@@ -139,6 +226,19 @@ async def check_email(client, email):
                              "К этому email привязан публичный аватар.", "Gravatar", 0.95))
     except httpx.HTTPError:
         pass
+    d = await _json(client, f"https://gravatar.com/{h}.json", follow_redirects=True)
+    entry = ((d or {}).get("entry") or [{}])[0] if isinstance(d, dict) else {}
+    for p in entry.get("phoneNumbers") or []:
+        out.append(_item("contact", f"Телефон в профиле Gravatar: {p.get('value')}", f"https://gravatar.com/{h}",
+                         "Номер указан в открытом профиле Gravatar.", "Gravatar", 0.9))
+    for e in entry.get("emails") or []:
+        if str(e.get("value", "")).casefold() != email.strip().casefold():
+            out.append(_item("contact", f"Другой email в профиле Gravatar: {e.get('value')}", f"https://gravatar.com/{h}",
+                             "Адрес указан в открытом профиле Gravatar.", "Gravatar", 0.9))
+    for a in entry.get("accounts") or []:
+        if str(a.get("url", "")).startswith("http"):
+            out.append(_item("profile", f"Gravatar: {a.get('name') or a.get('shortname') or 'аккаунт'}", a["url"],
+                             "Аккаунт привязан к открытому профилю Gravatar.", "Gravatar", 0.7))
     key = os.getenv("HIBP_API_KEY")
     if key:
         try:
